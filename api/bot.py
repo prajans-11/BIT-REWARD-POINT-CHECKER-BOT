@@ -9,7 +9,7 @@ import io
 import html
 from fastapi import FastAPI, Request
 from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, ForceReply
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -687,14 +687,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "add_review_note":
         await query.answer()
         await set_awaiting_review_note(user.id, True)
-        cancel_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("❌ Cancel", callback_data="cancel_review_note")]
-        ])
         await query.message.reply_html(
             "📝 <b>Share a small note / feedback!</b>\n\n"
-            "Just type your message below and send it. "
-            "Your feedback means a lot to Prajan! 🙌",
-            reply_markup=cancel_kb
+            "Type your feedback in the message bar below and tap <b>Send</b> 👇\n"
+            "Your feedback means a lot to Prajan! 🙌\n\n"
+            "<i>(Send /cancel if you want to skip.)</i>",
+            reply_markup=ForceReply(
+                selective=True,
+                input_field_placeholder="Write your feedback note here..."
+            )
         )
         return
 
@@ -808,6 +809,16 @@ async def last_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
     await update.message.reply_text(await format_report(data), parse_mode="HTML", reply_markup=reply_markup)
 
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if is_bot(user):
+        return
+    if await is_awaiting_review_note(user.id):
+        await set_awaiting_review_note(user.id, False)
+        await update.message.reply_text("❌ Feedback note cancelled.", reply_markup=get_main_keyboard())
+    else:
+        await update.message.reply_text("Nothing to cancel.", reply_markup=get_main_keyboard())
+
 # Register handlers only if bot is initialized
 if app_bot is not None:
     app_bot.add_handler(CommandHandler("start", start))
@@ -817,6 +828,7 @@ if app_bot is not None:
     app_bot.add_handler(CommandHandler("broadcastreview", broadcast_review))
     app_bot.add_handler(CommandHandler("reviews", reviews_dashboard))
     app_bot.add_handler(CommandHandler("review", review_command))
+    app_bot.add_handler(CommandHandler("cancel", cancel_command))
     app_bot.add_handler(CommandHandler("lastreport", last_report))
     app_bot.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
     app_bot.add_handler(CallbackQueryHandler(button_callback))
