@@ -9,7 +9,17 @@ import io
 import html
 from fastapi import FastAPI, Request
 from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, ForceReply
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    ForceReply,
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeChat,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -52,11 +62,32 @@ APP_BOT_INITIALIZED = False
 if BOT_TOKEN:
     app_bot = ApplicationBuilder().token(BOT_TOKEN).build()
 
-def get_main_keyboard():
+def get_main_keyboard(user_id=None):
     keyboard = [
-        [KeyboardButton("🔍 Check Points"), KeyboardButton("🕒 My Last Report")]
+        [KeyboardButton("🔍 Check Points"), KeyboardButton("🕒 My Last Report")],
+        [KeyboardButton("⭐ Rate Bot")]
     ]
+    if user_id is not None and int(user_id) == ADMIN_ID:
+        keyboard.append([KeyboardButton("📊 Stats"), KeyboardButton("⭐ Reviews")])
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+async def setup_bot_menus(bot):
+    user_commands = [
+        BotCommand("start", "Start the bot & check saved roll"),
+        BotCommand("lastreport", "View your last reward points report"),
+        BotCommand("review", "Rate the bot & share feedback"),
+        BotCommand("cancel", "Cancel current action"),
+    ]
+    admin_commands = user_commands + [
+        BotCommand("stats", "View user stats dashboard"),
+        BotCommand("reviews", "View bot ratings & feedback"),
+        BotCommand("broadcast", "Broadcast a news message to all users"),
+        BotCommand("broadcastreview", "Send 5-star review request to all users"),
+        BotCommand("exportusers", "Export users database as CSV"),
+        BotCommand("dbstatus", "Check database connection status"),
+    ]
+    await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+    await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
 
 # --- Helper to ignore bots ---
 def is_bot(user):
@@ -81,7 +112,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         last_roll = None
         
-    reply_markup = get_main_keyboard()
+    reply_markup = get_main_keyboard(user.id)
     
     if last_roll:
         inline_kb = [
@@ -758,6 +789,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await set_awaiting_review_note(user.id, False)
         await last_report(update, context)
         return
+    elif text == "⭐ Rate Bot":
+        await set_awaiting_review_note(user.id, False)
+        await review_command(update, context)
+        return
+    elif text == "📊 Stats" and user.id == ADMIN_ID:
+        await set_awaiting_review_note(user.id, False)
+        await stats(update, context)
+        return
+    elif text == "⭐ Reviews" and user.id == ADMIN_ID:
+        await set_awaiting_review_note(user.id, False)
+        await reviews_dashboard(update, context)
+        return
 
     # If the user clicked "Add Feedback Note", capture this message as their review note
     if await is_awaiting_review_note(user.id):
@@ -770,7 +813,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🙏 <b>Thank you so much for your feedback, mate!</b>\n"
             f"Your note has been saved.{rating_line}\n\n"
             "Wishing you a successful education and the very best placement! 🌟",
-            reply_markup=get_main_keyboard()
+            reply_markup=get_main_keyboard(user.id)
         )
         # Notify admin about the new feedback
         try:
@@ -815,9 +858,9 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await is_awaiting_review_note(user.id):
         await set_awaiting_review_note(user.id, False)
-        await update.message.reply_text("❌ Feedback note cancelled.", reply_markup=get_main_keyboard())
+        await update.message.reply_text("❌ Feedback note cancelled.", reply_markup=get_main_keyboard(user.id))
     else:
-        await update.message.reply_text("Nothing to cancel.", reply_markup=get_main_keyboard())
+        await update.message.reply_text("Nothing to cancel.", reply_markup=get_main_keyboard(user.id))
 
 # Register handlers only if bot is initialized
 if app_bot is not None:
@@ -876,6 +919,11 @@ async def lifespan(app: FastAPI):
         if BOT_TOKEN and WEBHOOK_URL and app_bot is not None:
             await app_bot.bot.set_webhook(WEBHOOK_URL)
             print("Bot webhook set to", WEBHOOK_URL)
+            try:
+                await setup_bot_menus(app_bot.bot)
+                print("Bot command menus configured for user and admin scopes")
+            except Exception as menu_err:
+                print("Menu setup error:", menu_err)
         else:
             print("Skipping set_webhook because BOT_TOKEN or WEBHOOK_URL missing")
     except Exception as e:
