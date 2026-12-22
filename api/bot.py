@@ -6,6 +6,7 @@ import asyncio
 import json
 import csv
 import io
+import html
 from fastapi import FastAPI, Request
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
@@ -21,7 +22,17 @@ from dotenv import load_dotenv
 from contextlib import asynccontextmanager
 
 # local imports
-from api.models import upsert_user, create_user_if_missing, save_report, get_last_report
+from api.models import (
+    upsert_user,
+    create_user_if_missing,
+    save_report,
+    get_last_report,
+    upsert_review_rating,
+    upsert_review_note,
+    get_user_review,
+    set_awaiting_review_note,
+    is_awaiting_review_note,
+)
 
 # --- Load environment variables ---
 load_dotenv()
@@ -254,6 +265,173 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     await update.message.reply_text(f"✅ Message sent to {sent_count} users.")
 
+# ======================== REVIEW & FEEDBACK FLOW ========================
+
+def build_review_message(selected_rating=None, note=None):
+    text = (
+        "<b>Hey mate! 👋</b>\n\n"
+        "Thank you so much for using my bot! I really hope you're happy with it "
+        "and found it fast enough to check your reward points. ⚡\n\n"
+        "Please rate the bot out of 5 below so I can see how helpful it has been, "
+        "and feel free to share a small note or feedback!\n\n"
+        "— <b>Your BIT boy, Prajan</b> (2026 passed out) 🎓\n"
+        "<i>Wishing you a successful education and the very best placement! 🌟</i>"
+    )
+    if selected_rating:
+        filled = "★" * selected_rating + "☆" * (5 - selected_rating)
+        text += f"\n\n✅ <b>Your rating:</b> {selected_rating}/5  {filled}"
+    else:
+        text += "\n\n👇 <i>Tap a star below to rate:</i>"
+    if note:
+        safe_note = html.escape(note)
+        text += f"\n📝 <b>Your note:</b> <i>{safe_note}</i>"
+    return text
+
+def build_review_keyboard(selected_rating=0, has_note=False):
+    stars_row = [
+        InlineKeyboardButton(
+            "★" if i <= selected_rating else "☆",
+            callback_data=f"rate_{i}"
+        )
+        for i in range(1, 6)
+    ]
+    note_label = "✏️ Edit Feedback Note" if has_note else "📝 Add Feedback Note"
+    return InlineKeyboardMarkup([
+        stars_row,
+        [InlineKeyboardButton(note_label, callback_data="add_review_note")]
+    ])
+
+async def review_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if is_bot(user):
+        return
+    existing = await get_user_review(user.id)
+    rating = (existing.get("rating") or 0) if existing else 0
+    note = existing.get("note") if existing else None
+    await update.message.reply_html(
+        build_review_message(selected_rating=rating or None, note=note),
+        reply_markup=build_review_keyboard(selected_rating=rating, has_note=bool(note))
+    )
+
+async def broadcast_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if is_bot(user) or user.id != ADMIN_ID:
+        await update.message.reply_text("❌ You are not authorized to use this command.")
+        return
+    try:
+        from api.db import get_collection
+        users_col = get_collection("users")
+        users = await asyncio.to_thread(lambda: list(users_col.find({}, {"user_id": 1})))
+    except Exception:
+        await update.message.reply_text("⚠️ DB error. Set MONGO_URI and ensure access to enable broadcast.")
+        return
+
+    msg_text = build_review_message(selected_rating=None, note=None)
+    reply_markup = build_review_keyboard(selected_rating=0, has_note=False)
+
+    sent_count = 0
+    failed_count = 0
+    for doc in users:
+        try:
+            await context.bot.send_message(
+                chat_id=doc["user_id"],
+                text=msg_text,
+                parse_mode="HTML",
+                reply_markup=reply_markup
+            )
+            sent_count += 1
+        except Exception:
+            failed_count += 1
+        await asyncio.sleep(0.05)
+
+    await update.message.reply_text(
+        f"✅ Review request sent to {sent_count} users."
+        + (f" ({failed_count} failed/blocked)" if failed_count else "")
+    )
+
+async def get_reviews_message_and_keyboard(page: int):
+    from api.db import get_collection
+
+    reviews_col = get_collection("reviews")
+    all_reviews = await asyncio.to_thread(
+        lambda: list(reviews_col.find({}).sort("updated_at", -1))
+    )
+
+    total_reviews = len(all_reviews)
+    ratings = [r["rating"] for r in all_reviews if isinstance(r.get("rating"), int) and 1 <= r["rating"] <= 5]
+    avg_rating = (sum(ratings) / len(ratings)) if ratings else 0.0
+
+    counts = {i: 0 for i in range(1, 6)}
+    for val in ratings:
+        counts[val] += 1
+
+    msg_text = "⭐ <b>Bot Reviews Dashboard</b>\n"
+    msg_text += f"📝 <b>Total Responses:</b> <code>{total_reviews}</code>\n"
+    msg_text += f"📊 <b>Average Rating:</b> <code>{avg_rating:.2f} / 5.00</code> ({len(ratings)} rated)\n"
+    if ratings:
+        dist = " • ".join(f"{s}★:{counts[s]}" for s in range(5, 0, -1))
+        msg_text += f"📈 <b>Breakdown:</b> {dist}\n"
+    msg_text += "───────────────────\n"
+
+    page_size = 8
+    total_pages = max(1, (total_reviews + page_size - 1) // page_size)
+    page = max(1, min(page, total_pages))
+
+    if not all_reviews:
+        msg_text += "\n<i>No reviews submitted yet.</i>"
+    else:
+        skip = (page - 1) * page_size
+        page_items = all_reviews[skip:skip + page_size]
+        msg_text += f"💬 <b>Reviews (Page {page}/{total_pages}):</b>\n\n"
+        for idx, r in enumerate(page_items, start=skip + 1):
+            uname = r.get("username")
+            fname = r.get("first_name")
+            if uname:
+                who = f"@{html.escape(uname)}"
+            elif fname:
+                who = f"{html.escape(fname)} (ID: {r.get('user_id')})"
+            else:
+                who = f"ID: {r.get('user_id')}"
+
+            rating_val = r.get("rating")
+            if isinstance(rating_val, int) and 1 <= rating_val <= 5:
+                stars_str = "★" * rating_val + "☆" * (5 - rating_val) + f" ({rating_val}/5)"
+            else:
+                stars_str = "Not rated"
+
+            note = r.get("note")
+            note_str = f"<i>{html.escape(note)}</i>" if note else "<i>—</i>"
+
+            updated_at = r.get("updated_at")
+            time_str = updated_at.strftime("%b %d, %H:%M") if updated_at else "Unknown"
+
+            msg_text += (
+                f"<b>{idx}. {who}</b>\n"
+                f" ├ ⭐ {stars_str}\n"
+                f" ├ 💬 {note_str}\n"
+                f" └ 🕒 <code>{time_str}</code>\n\n"
+            )
+
+    nav_row = []
+    if page > 1:
+        nav_row.append(InlineKeyboardButton("◀️ Prev", callback_data=f"reviews_page_{page-1}"))
+    nav_row.append(InlineKeyboardButton(f"📄 {page}/{total_pages}", callback_data="reviews_noop"))
+    if page < total_pages:
+        nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"reviews_page_{page+1}"))
+
+    return msg_text, InlineKeyboardMarkup([nav_row])
+
+async def reviews_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if is_bot(user) or user.id != ADMIN_ID:
+        await update.message.reply_text("❌ You are not authorized.")
+        return
+    try:
+        msg_text, markup = await get_reviews_message_and_keyboard(page=1)
+        await update.message.reply_html(msg_text, reply_markup=markup)
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ DB/Reviews error: {e}")
+
 # Fallback/default dates in case sheet fetching fails
 DEFAULT_REDEMPTION_DATES = {
     "S7": {"ip1": "29.08.2026", "ip2": "17.10.2026"},
@@ -481,6 +659,54 @@ async def fetch_and_send_report(chat_id: int, user, roll: str, context: ContextT
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user = query.from_user
+
+    if query.data.startswith("rate_"):
+        try:
+            rating = int(query.data.split("rate_")[1])
+            if rating < 1 or rating > 5:
+                raise ValueError("Invalid rating")
+        except Exception:
+            await query.answer("Invalid rating.", show_alert=True)
+            return
+
+        await upsert_review_rating(user.id, user.username, user.first_name, rating)
+        existing = await get_user_review(user.id)
+        note = existing.get("note") if existing else None
+        await query.answer(f"Thanks! You rated {rating}/5 ⭐")
+        try:
+            await query.message.edit_text(
+                text=build_review_message(selected_rating=rating, note=note),
+                parse_mode="HTML",
+                reply_markup=build_review_keyboard(selected_rating=rating, has_note=bool(note))
+            )
+        except Exception:
+            pass
+        return
+
+    if query.data == "add_review_note":
+        await query.answer()
+        await set_awaiting_review_note(user.id, True)
+        cancel_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ Cancel", callback_data="cancel_review_note")]
+        ])
+        await query.message.reply_html(
+            "📝 <b>Share a small note / feedback!</b>\n\n"
+            "Just type your message below and send it. "
+            "Your feedback means a lot to Prajan! 🙌",
+            reply_markup=cancel_kb
+        )
+        return
+
+    if query.data == "cancel_review_note":
+        await query.answer("Cancelled")
+        await set_awaiting_review_note(user.id, False)
+        try:
+            await query.message.edit_text("❌ Feedback note cancelled.")
+        except Exception:
+            pass
+        return
+
     await query.answer()
     if query.data == "check_another":
         await query.message.reply_html("📩 Please send your Roll Number (e.g. <code>7376221CS259</code>) to fetch your report.")
@@ -500,6 +726,18 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"Error handling stats page callback: {e}")
     elif query.data == "stats_noop":
         pass
+    elif query.data.startswith("reviews_page_"):
+        if query.from_user.id != ADMIN_ID:
+            await context.bot.send_message(chat_id=update.effective_chat.id, text="❌ You are not authorized to view reviews.")
+            return
+        page = int(query.data.split("reviews_page_")[1])
+        try:
+            msg_text, markup = await get_reviews_message_and_keyboard(page)
+            await query.message.edit_text(text=msg_text, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            print(f"Error handling reviews page callback: {e}")
+    elif query.data == "reviews_noop":
+        pass
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -510,12 +748,45 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
         
     if text == "🔍 Check Points":
+        await set_awaiting_review_note(user.id, False)
         await update.message.reply_html(
             "📩 Please send your Roll Number (e.g. <code>7376221CS259</code>) to fetch your report."
         )
         return
     elif text == "🕒 My Last Report":
+        await set_awaiting_review_note(user.id, False)
         await last_report(update, context)
+        return
+
+    # If the user clicked "Add Feedback Note", capture this message as their review note
+    if await is_awaiting_review_note(user.id):
+        await upsert_review_note(user.id, user.username, user.first_name, text)
+        await set_awaiting_review_note(user.id, False)
+        existing = await get_user_review(user.id)
+        rating = existing.get("rating") if existing else None
+        rating_line = f"\n⭐ Rating: <b>{rating}/5</b>" if rating else "\n<i>Tip: You can also tap a star on the message above to rate out of 5!</i>"
+        await update.message.reply_html(
+            "🙏 <b>Thank you so much for your feedback, mate!</b>\n"
+            f"Your note has been saved.{rating_line}\n\n"
+            "Wishing you a successful education and the very best placement! 🌟",
+            reply_markup=get_main_keyboard()
+        )
+        # Notify admin about the new feedback
+        try:
+            who = f"@{html.escape(user.username)}" if user.username else f"{html.escape(user.first_name or 'User')} (ID: {user.id})"
+            stars = f"{'★' * rating}{'☆' * (5 - rating)} ({rating}/5)" if rating else "Not rated yet"
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"💌 <b>New Bot Feedback Received!</b>\n\n"
+                    f"👤 <b>From:</b> {who}\n"
+                    f"⭐ <b>Rating:</b> {stars}\n"
+                    f"📝 <b>Note:</b> <i>{html.escape(text)}</i>"
+                ),
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
         return
 
     await fetch_and_send_report(update.effective_chat.id, user, text, context, reply_to_message_id=update.message.message_id)
@@ -543,6 +814,9 @@ if app_bot is not None:
     app_bot.add_handler(CommandHandler("stats", stats))
     app_bot.add_handler(CommandHandler("exportusers", export_users))
     app_bot.add_handler(CommandHandler("broadcast", broadcast))
+    app_bot.add_handler(CommandHandler("broadcastreview", broadcast_review))
+    app_bot.add_handler(CommandHandler("reviews", reviews_dashboard))
+    app_bot.add_handler(CommandHandler("review", review_command))
     app_bot.add_handler(CommandHandler("lastreport", last_report))
     app_bot.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
     app_bot.add_handler(CallbackQueryHandler(button_callback))

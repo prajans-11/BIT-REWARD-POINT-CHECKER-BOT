@@ -69,3 +69,91 @@ async def get_last_report(user_id: int):
         return user.get("last_report")
     except Exception:
         return None
+
+# --- Review & Feedback helpers ---
+
+async def upsert_review_rating(user_id: int, username: Optional[str], first_name: Optional[str], rating: int):
+    now = datetime.utcnow()
+    query = {"user_id": int(user_id)}
+    update = {
+        "$set": {
+            "username": username,
+            "first_name": first_name,
+            "rating": int(rating),
+            "updated_at": now
+        },
+        "$setOnInsert": {
+            "user_id": int(user_id),
+            "note": None,
+            "created_at": now
+        }
+    }
+    try:
+        reviews_col = get_collection("reviews")
+        await asyncio.to_thread(reviews_col.update_one, query, update, upsert=True)
+        return True
+    except Exception:
+        return False
+
+async def upsert_review_note(user_id: int, username: Optional[str], first_name: Optional[str], note: str):
+    now = datetime.utcnow()
+    query = {"user_id": int(user_id)}
+    update = {
+        "$set": {
+            "username": username,
+            "first_name": first_name,
+            "note": note,
+            "updated_at": now
+        },
+        "$setOnInsert": {
+            "user_id": int(user_id),
+            "rating": None,
+            "created_at": now
+        }
+    }
+    try:
+        reviews_col = get_collection("reviews")
+        await asyncio.to_thread(reviews_col.update_one, query, update, upsert=True)
+        return True
+    except Exception:
+        return False
+
+async def get_user_review(user_id: int):
+    try:
+        reviews_col = get_collection("reviews")
+        return await asyncio.to_thread(reviews_col.find_one, {"user_id": int(user_id)})
+    except Exception:
+        return None
+
+async def set_awaiting_review_note(user_id: int, awaiting: bool):
+    try:
+        users_col = get_collection("users")
+        update = {
+            "$set": {
+                "awaiting_review_note": bool(awaiting),
+                "awaiting_review_note_at": datetime.utcnow() if awaiting else None
+            }
+        }
+        await asyncio.to_thread(users_col.update_one, {"user_id": int(user_id)}, update, upsert=True)
+        return True
+    except Exception:
+        return False
+
+async def is_awaiting_review_note(user_id: int, max_age_minutes: int = 30) -> bool:
+    try:
+        users_col = get_collection("users")
+        doc = await asyncio.to_thread(
+            users_col.find_one,
+            {"user_id": int(user_id)},
+            {"awaiting_review_note": 1, "awaiting_review_note_at": 1}
+        )
+        if not doc or not doc.get("awaiting_review_note"):
+            return False
+        ts = doc.get("awaiting_review_note_at")
+        if ts and (datetime.utcnow() - ts).total_seconds() > max_age_minutes * 60:
+            # Stale prompt; clear it automatically
+            await set_awaiting_review_note(user_id, False)
+            return False
+        return True
+    except Exception:
+        return False
