@@ -148,6 +148,27 @@ async def get_user_review(user_id: int):
     except Exception:
         return None
 
+async def get_rating_summary():
+    """Return aggregate anonymous rating stats (no user PII)."""
+    try:
+        reviews_col = get_collection("reviews")
+        docs = await asyncio.to_thread(
+            lambda: list(reviews_col.find({}, {"rating": 1, "_id": 0}))
+        )
+        ratings = [
+            d["rating"] for d in docs
+            if isinstance(d.get("rating"), int) and 1 <= d["rating"] <= 5
+        ]
+        count = len(ratings)
+        avg = round(sum(ratings) / count, 1) if count else 0.0
+        return {
+            "average": avg,
+            "count": count,
+            "total_responses": len(docs)
+        }
+    except Exception:
+        return {"average": 0.0, "count": 0, "total_responses": 0}
+
 async def set_awaiting_review_note(user_id: int, awaiting: bool):
     try:
         users_col = get_collection("users")

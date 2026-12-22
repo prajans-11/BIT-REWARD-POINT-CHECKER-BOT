@@ -8,6 +8,7 @@ import csv
 import io
 import html
 from fastapi import FastAPI, Request
+from fastapi.responses import Response
 from datetime import datetime, timedelta
 from telegram import (
     Update,
@@ -40,6 +41,7 @@ from api.models import (
     upsert_review_rating,
     upsert_review_note,
     get_user_review,
+    get_rating_summary,
     set_awaiting_review_note,
     is_awaiting_review_note,
     mark_update_processed,
@@ -985,6 +987,89 @@ async def telegram_webhook(request: Request):
 @app.get("/api/webhook")
 async def webhook_info():
     return {"status": "ok", "message": "Send POST requests from Telegram to this endpoint"}
+
+# public anonymous rating stats (Shields.io endpoint compatible)
+@app.get("/api/rating")
+async def rating_json():
+    summary = await get_rating_summary()
+    count = summary["count"]
+    avg = summary["average"]
+    if count == 0:
+        msg = "No ratings yet"
+        color = "lightgrey"
+    else:
+        word = "rating" if count == 1 else "ratings"
+        msg = f"{avg:.1f}/5 ★ ({count} {word})"
+        if avg >= 4.0:
+            color = "brightgreen"
+        elif avg >= 3.0:
+            color = "yellowgreen"
+        elif avg >= 2.0:
+            color = "orange"
+        else:
+            color = "red"
+    return {
+        "schemaVersion": 1,
+        "label": "bot rating",
+        "message": msg,
+        "color": color,
+        "average": avg,
+        "count": count,
+    }
+
+# direct SVG live rating badge for GitHub README
+@app.get("/api/rating-badge.svg")
+async def rating_badge_svg():
+    summary = await get_rating_summary()
+    count = summary["count"]
+    avg = summary["average"]
+    label = "Bot Rating"
+    if count == 0:
+        value = "No ratings yet"
+        color = "#9f9f9f"
+    else:
+        word = "review" if count == 1 else "reviews"
+        value = f"{avg:.1f}/5 ★ ({count} {word})"
+        if avg >= 4.0:
+            color = "#2ea44f"
+        elif avg >= 3.0:
+            color = "#97ca00"
+        elif avg >= 2.0:
+            color = "#fe7d37"
+        else:
+            color = "#e05d44"
+
+    safe_label = html.escape(label)
+    safe_value = html.escape(value)
+    label_w = max(72, len(label) * 7 + 16)
+    value_w = max(92, len(value) * 7 + 20)
+    total_w = label_w + value_w
+    label_x = label_w / 2
+    value_x = label_w + value_w / 2
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="24" role="img" aria-label="{safe_label}: {safe_value}">'
+        f'<linearGradient id="s" x2="0" y2="100%">'
+        f'<stop offset="0" stop-color="#bbb" stop-opacity=".1"/>'
+        f'<stop offset="1" stop-opacity=".1"/>'
+        f'</linearGradient>'
+        f'<clipPath id="r"><rect width="{total_w}" height="24" rx="4" fill="#fff"/></clipPath>'
+        f'<g clip-path="url(#r)">'
+        f'<rect width="{label_w}" height="24" fill="#24292e"/>'
+        f'<rect x="{label_w}" width="{value_w}" height="24" fill="{color}"/>'
+        f'<rect width="{total_w}" height="24" fill="url(#s)"/>'
+        f'</g>'
+        f'<g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11.5" font-weight="600">'
+        f'<text x="{label_x}" y="16">{safe_label}</text>'
+        f'<text x="{value_x}" y="16">{safe_value}</text>'
+        f'</g>'
+        f'</svg>'
+    )
+    return Response(
+        content=svg,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=300, s-maxage=300"}
+    )
 
 # Vercel detects ASGI apps by the exported `app` variable; no extra handler needed.
 
