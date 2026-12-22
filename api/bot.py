@@ -42,6 +42,7 @@ from api.models import (
     get_user_review,
     set_awaiting_review_note,
     is_awaiting_review_note,
+    mark_update_processed,
 )
 
 # --- Load environment variables ---
@@ -280,21 +281,31 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         from api.db import get_collection
-        import asyncio
         users_col = get_collection("users")
-        # fetch all user ids synchronously in a separate thread
-        users = await asyncio.to_thread(lambda: list(users_col.find({}, {"user_id": 1})))
+        # fetch unique user ids to prevent duplicate sends (1 attempt per user, no retries)
+        raw_ids = await asyncio.to_thread(users_col.distinct, "user_id")
+        user_ids = [int(uid) for uid in raw_ids if uid is not None]
     except Exception:
         await update.message.reply_text("⚠️ DB error. Set MONGO_URI and ensure access to enable broadcast.")
         return
-    sent_count = 0
-    for doc in users:
-        try:
-            await context.bot.send_message(chat_id=doc["user_id"], text=f"📢 Broadcast:\n{msg}")
-            sent_count += 1
-        except Exception:
-            pass
-    await update.message.reply_text(f"✅ Message sent to {sent_count} users.")
+
+    sem = asyncio.Semaphore(10)
+
+    async def _send_one(uid: int) -> bool:
+        async with sem:
+            try:
+                await context.bot.send_message(chat_id=uid, text=f"📢 Broadcast:\n{msg}")
+                return True
+            except Exception:
+                return False
+
+    results = await asyncio.gather(*(_send_one(uid) for uid in user_ids))
+    sent_count = sum(1 for ok in results if ok)
+    failed_count = len(results) - sent_count
+    await update.message.reply_text(
+        f"✅ Message sent to {sent_count} unique users."
+        + (f" ({failed_count} failed/blocked)" if failed_count else "")
+    )
 
 # ======================== REVIEW & FEEDBACK FLOW ========================
 
@@ -352,7 +363,9 @@ async def broadcast_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         from api.db import get_collection
         users_col = get_collection("users")
-        users = await asyncio.to_thread(lambda: list(users_col.find({}, {"user_id": 1})))
+        # fetch unique user ids so nobody receives duplicate review messages
+        raw_ids = await asyncio.to_thread(users_col.distinct, "user_id")
+        user_ids = [int(uid) for uid in raw_ids if uid is not None]
     except Exception:
         await update.message.reply_text("⚠️ DB error. Set MONGO_URI and ensure access to enable broadcast.")
         return
@@ -360,23 +373,27 @@ async def broadcast_review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg_text = build_review_message(selected_rating=None, note=None)
     reply_markup = build_review_keyboard(selected_rating=0, has_note=False)
 
-    sent_count = 0
-    failed_count = 0
-    for doc in users:
-        try:
-            await context.bot.send_message(
-                chat_id=doc["user_id"],
-                text=msg_text,
-                parse_mode="HTML",
-                reply_markup=reply_markup
-            )
-            sent_count += 1
-        except Exception:
-            failed_count += 1
-        await asyncio.sleep(0.05)
+    sem = asyncio.Semaphore(10)
+
+    async def _send_one(uid: int) -> bool:
+        async with sem:
+            try:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=msg_text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup
+                )
+                return True
+            except Exception:
+                return False
+
+    results = await asyncio.gather(*(_send_one(uid) for uid in user_ids))
+    sent_count = sum(1 for ok in results if ok)
+    failed_count = len(results) - sent_count
 
     await update.message.reply_text(
-        f"✅ Review request sent to {sent_count} users."
+        f"✅ Review request sent to {sent_count} unique users."
         + (f" ({failed_count} failed/blocked)" if failed_count else "")
     )
 
@@ -956,6 +973,10 @@ async def telegram_webhook(request: Request):
     except Exception:
         return {"status": "bad request"}, 400
     update = Update.de_json(data, app_bot.bot)
+    # Deduplicate Telegram webhook retries (e.g. if a broadcast takes > timeout)
+    is_new = await mark_update_processed(update.update_id)
+    if not is_new:
+        return {"status": "duplicate_skipped"}
     # Await processing to keep the event loop alive in serverless
     await app_bot.process_update(update)
     return {"status": "ok"}

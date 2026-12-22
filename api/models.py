@@ -2,6 +2,7 @@
 from datetime import datetime
 from typing import Optional
 import asyncio
+from pymongo.errors import DuplicateKeyError
 from api.db import get_collection
 
 async def upsert_user(user_id: int, username: Optional[str], last_seen: datetime, last_report: dict = None):
@@ -22,18 +23,40 @@ async def upsert_user(user_id: int, username: Optional[str], last_seen: datetime
 async def create_user_if_missing(user_id: int, username: Optional[str], last_seen: datetime):
     try:
         users_col = get_collection("users")
-        doc = await asyncio.to_thread(users_col.find_one, {"user_id": int(user_id)})
-        if not doc:
-            await asyncio.to_thread(users_col.insert_one, {
-                "user_id": int(user_id),
-                "username": username,
-                "last_seen": last_seen,
-                "total_requests": 0,
-                "last_report": None,
-                "last_roll": None
-            })
+        await asyncio.to_thread(
+            users_col.update_one,
+            {"user_id": int(user_id)},
+            {
+                "$setOnInsert": {
+                    "user_id": int(user_id),
+                    "username": username,
+                    "last_seen": last_seen,
+                    "total_requests": 0,
+                    "last_report": None,
+                    "last_roll": None
+                }
+            },
+            upsert=True
+        )
     except Exception:
         return
+
+async def mark_update_processed(update_id: int) -> bool:
+    """Atomically claim a Telegram update_id. Returns True if new, False if duplicate retry."""
+    if update_id is None:
+        return True
+    try:
+        col = get_collection("processed_updates")
+        await asyncio.to_thread(
+            col.insert_one,
+            {"_id": int(update_id), "created_at": datetime.utcnow()}
+        )
+        return True
+    except DuplicateKeyError:
+        return False
+    except Exception:
+        # If DB is temporarily unavailable, don't drop legitimate updates
+        return True
 
 async def save_report(user_id: int, roll_no: str, report: dict):
     now = datetime.utcnow()
