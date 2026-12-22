@@ -1,6 +1,6 @@
 # BIT Reward Point Checker Bot
 
-![Live Bot Rating](https://bit-reward-point-checker-bot.vercel.app/api/rating-badge.svg)
+![Live Bot Rating](https://img.shields.io/endpoint?url=https%3A%2F%2Fbit-reward-point-checker-bot.vercel.app%2Fapi%2Frating)
 
 A fast, lightweight Telegram bot built for **Bannari Amman Institute of Technology (BIT)** students to check their reward points, redemption history, current balance, and semester redemption deadlines in seconds.
 
